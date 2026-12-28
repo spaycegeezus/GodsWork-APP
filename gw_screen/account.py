@@ -14,7 +14,7 @@ from kivy.metrics import dp
 from utils.lux_ui import RoundedButton, RoundedTextInput, RoundedSpinner, LuxCard, vertical_gradient, GOLD, EMERALD, SAPPHIRE, AMETHYST, ROSE, TEXT, TEXT_DIM, INK_TOP, INK_BOTTOM
 from kivy.uix.slider import Slider
 from kivy.graphics import Rectangle, Color
-from utils.data_handler import PREDEFINED_TASKS, DataHandler, LEDGER_PATH
+from utils.data_handler import PREDEFINED_TASKS, DataHandler, LEDGER_PATH, CATEGORY_CONFIG
 from utils.service_popups import open_service_popup
 from gw_screen.custom_task_popup import CustomTaskPopup, TaskFormPopup
 from datetime import datetime
@@ -307,49 +307,7 @@ class AccountScreen(Screen):
             return False
         return True
 
-    def report_task(self, instance):
-        if not self.check_username_loaded():
-            return
 
-        if not self.selected_task:
-            self.transfer_result.text = 'Please select a task.'
-            return
-
-        weight = self.weight_slider.value
-        base_joules = self.selected_task.get('joules', 0)
-        base_weight = self.selected_task.get('weight', 1)
-        scaled_joules = int((base_joules / base_weight) * weight)
-
-        # Admin/system-originated credit
-        transaction = self.data_handler.update_balance_with_transaction(
-            from_user=None,  # system source
-            to_user=self.current_username,
-            amount=scaled_joules,
-            transaction_type="task_completion",
-            metadata={
-                "task_name": self.selected_task['name'],
-                "category": self.selected_task['category'],
-                "weight": weight
-            },
-            admin=self.is_admin()  # 🟣 FLAG
-        )
-
-        # Save task linked to ledger
-        self.data_handler.save_task({
-            "task_name": self.selected_task['name'],
-            "category": self.selected_task['category'],
-            "value": scaled_joules,
-            "weight": weight,
-            "timestamp": datetime.utcnow().isoformat(),
-            "transaction_hash": transaction["hash"]
-        }, self.current_username)
-
-        self.update_balance()
-        self.transfer_result.text = f"Added {scaled_joules} JOULES"
-
-        self.selected_task = None
-        self.task_spinner.text = 'Select Task'
-        self.weight_slider.value = 1.0
 
     def add_to_balance(self, amount):
         if not self.check_username_loaded():
@@ -404,7 +362,9 @@ class AccountScreen(Screen):
             print(f"Transfer error: {e}")
 
     def update_weight_label(self, instance, value):
-        self.weight_label.text = f'Weight/Time: {value:.1f} kg/(Hr,Min)'
+        unit = getattr(self, "_category_unit", "units")
+        mult = getattr(self, "_category_multiplier", 1.0)
+        self.weight_label.text = (f"{value:.1f} {unit}  ·  x{mult} category bonus")
 
     def log_transaction(self, to, amount):
         now = datetime.utcnow().isoformat()
@@ -431,23 +391,53 @@ class AccountScreen(Screen):
             self.transfer_result.text = 'Please select a task.'
             return
 
+        # ---------- compute payout ----------
         weight = self.weight_slider.value
         base_joules = self.selected_task.get('joules', 0)
         base_weight = self.selected_task.get('weight', 1)
-        scaled_joules = (base_joules / base_weight) * weight
+        category = self.selected_task.get('category', '')
 
-        task_data = {
+        config = CATEGORY_CONFIG.get(category, {"multiplier": 1.0})
+        multiplier = config["multiplier"]
+
+        scaled_joules = int((base_joules / base_weight) * weight * multiplier)
+
+        # ---------- single credit, single ledger write ----------
+        transaction = self.data_handler.update_balance_with_transaction(
+            from_user=None,  # system source
+            to_user=self.current_username,
+            amount=scaled_joules,
+            transaction_type="task_completion",
+            metadata={
+                "task_name": self.selected_task['name'],
+                "category": category,
+                "weight": weight,
+                "base_value": base_joules,
+                "category_multiplier": multiplier,
+            },
+        )
+
+        # ---------- save task with the ledger hash + audit trail ----------
+        self.data_handler.save_task({
             "task_name": self.selected_task['name'],
-            "category": self.selected_task['category'],
+            "category": category,
             "value": scaled_joules,
+            "base_value": base_joules,
             "weight": weight,
+            "category_multiplier": multiplier,
             "timestamp": datetime.utcnow().isoformat(),
-            "note": "Self-reported"
-        }
+            "transaction_hash": transaction["hash"],
+            "note": "Self-reported",
+        }, self.current_username)
 
-        self.data_handler.save_task(task_data, self.current_username)
-        self.add_to_balance(scaled_joules)
-        self.transfer_result.text = f"Added {int(scaled_joules)} JOULES for {weight:.1f} kg of {self.selected_task['name']}"
+        # ---------- refresh UI (do NOT call add_to_balance — already credited) ----------
+        self.update_balance()
+        self.transfer_result.text = (
+            f"Added {scaled_joules} JOULES for {weight:.1f} units of "
+            f"{self.selected_task['name']} (x{multiplier} category bonus)"
+        )
+
+        # ---------- reset selectors ----------
         self.selected_task = None
         self.task_spinner.text = 'Select Task'
         self.weight_slider.value = 1.0
@@ -463,7 +453,22 @@ class AccountScreen(Screen):
 
     def update_tasks(self, spinner, category):
         self.selected_category = category
-        self.task_spinner.values = [task['name'] for task in PREDEFINED_TASKS[category]]
+        self.task_spinner.values = [t['name'] for t in PREDEFINED_TASKS[category]]
+
+        # Reconfigure the slider to match the category
+        config = CATEGORY_CONFIG.get(category, {})
+        if config:
+            self.weight_slider.min = config["slider_min"]
+            self.weight_slider.max = config["slider_max"]
+            self.weight_slider.step = config["step"]
+            self.weight_slider.value = config["slider_min"]
+            self._category_unit = config["unit"]
+            self._category_multiplier = config["multiplier"]
+        else:
+            self._category_unit = "units"
+            self._category_multiplier = 1.0
+
+        self.update_weight_label(self.weight_slider, self.weight_slider.value)
 
     def set_selected_task(self, spinner, task_name):
         for task in PREDEFINED_TASKS.get(self.selected_category, []):
@@ -529,74 +534,241 @@ class AccountScreen(Screen):
         self.manager.current = 'service'
 
 class AdminScreen(Screen):
+    """Admin console — styled to match the rest of the app."""
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.data_handler = DataHandler()
-        layout = BoxLayout(orientation='vertical')
         self.current_username = ""
         self.user_id = "admin"
+        self._search_term = ""
 
-        # Toolbar
-        toolbar = BoxLayout(size_hint_y=None, height=50)
-        back_btn = Button(text='Back')
-        back_btn.bind(on_press=self.go_back)
-        refresh_btn = Button(text='Refresh')
+        # ---------- gradient backdrop ----------
+        with self.canvas.before:
+            Color(1, 1, 1, 1)
+            self._bg_rect = Rectangle(
+                texture=vertical_gradient(INK_TOP, INK_BOTTOM)
+            )
+        self.bind(pos=self._sync_bg, size=self._sync_bg)
+
+        # ---------- scroll root ----------
+        root = BoxLayout(orientation='vertical')
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(4))
+        self.layout = BoxLayout(
+            orientation='vertical',
+            padding=dp(18), spacing=dp(14),
+            size_hint_y=None,
+        )
+        self.layout.bind(minimum_height=self.layout.setter('height'))
+        scroll.add_widget(self.layout)
+        root.add_widget(scroll)
+        self.add_widget(root)
+
+        # =========================================================
+        # HEADER CARD
+        # =========================================================
+        header = LuxCard()
+
+        header.add_widget(Label(
+            text='[b]A D M I N   C O N S O L E[/b]', markup=True,
+            color=GOLD, font_size=dp(18),
+            size_hint_y=None, height=dp(30),
+        ))
+
+        self.count_label = Label(
+            text='',
+            color=TEXT_DIM, font_size=dp(13),
+            size_hint_y=None, height=dp(22),
+        )
+        header.add_widget(self.count_label)
+
+        search_row = BoxLayout(
+            orientation='horizontal',
+            size_hint_y=None, height=dp(46), spacing=dp(8),
+        )
+        self.search_input = RoundedTextInput(
+            hint_text='Filter users...',
+            multiline=False,
+            size_hint=(0.62, 1),
+        )
+        self.search_input.bind(text=self._on_search)
+
+        refresh_btn = RoundedButton(
+            text='Refresh', bg_color=EMERALD,
+            size_hint=(0.38, 1),
+        )
         refresh_btn.bind(on_press=self.refresh_users)
-        toolbar.add_widget(back_btn)
-        toolbar.add_widget(refresh_btn)
-        layout.add_widget(toolbar)
 
-        # Scrollable user list
-        self.scroll = ScrollView()
-        self.user_grid = GridLayout(cols=1, spacing=5, size_hint_y=None)
+        search_row.add_widget(self.search_input)
+        search_row.add_widget(refresh_btn)
+        header.add_widget(search_row)
+
+        self.layout.add_widget(header)
+
+        # =========================================================
+        # USER LIST
+        # =========================================================
+        self.user_grid = GridLayout(
+            cols=1, spacing=dp(10),
+            size_hint_y=None,
+        )
         self.user_grid.bind(minimum_height=self.user_grid.setter('height'))
-        self.scroll.add_widget(self.user_grid)
-        layout.add_widget(self.scroll)
+        self.layout.add_widget(self.user_grid)
 
-        self.add_widget(layout)
+        # =========================================================
+        # BACK BUTTON
+        # =========================================================
+        home_btn = RoundedButton(
+            text='Back to Home', bg_color=ROSE,
+            size_hint=(0.6, None), height=dp(44),
+            pos_hint={'center_x': 0.5},
+        )
+        home_btn.bind(on_press=self.go_back)
+        self.layout.add_widget(home_btn)
 
-    def on_pre_enter(self):
+    # ---------------------------------------------------------
+    # backdrop
+    # ---------------------------------------------------------
+    def _sync_bg(self, *args):
+        self._bg_rect.pos = self.pos
+        self._bg_rect.size = self.size
+
+    # ---------------------------------------------------------
+    # lifecycle
+    # ---------------------------------------------------------
+    def on_pre_enter(self, *args):
         self.refresh_users()
 
     def refresh_users(self, *args):
+        self._render_users()
+
+    def _on_search(self, instance, value):
+        self._search_term = value.strip().lower()
+        self._render_users()
+
+    def _render_users(self, *args):
         self.user_grid.clear_widgets()
-        users = self.data_handler.get_all_users()
+
+        all_users = self.data_handler.get_all_users()
+        users = [u for u in all_users if self._search_term in u.lower()]
+
+        if self._search_term:
+            self.count_label.text = (
+                f"{len(users)} of {len(all_users)} users shown"
+            )
+        else:
+            n = len(all_users)
+            self.count_label.text = f"{n} user{'s' if n != 1 else ''}"
+
+        if not users:
+            self.user_grid.add_widget(Label(
+                text='No users match.',
+                color=TEXT_DIM, font_size=dp(14),
+                size_hint_y=None, height=dp(60),
+            ))
+            return
+
         for username in users:
             self.user_grid.add_widget(self.build_user_row(username))
 
+    # ---------------------------------------------------------
+    # one user = one card
+    # ---------------------------------------------------------
     def build_user_row(self, username):
-        row = BoxLayout(size_hint_y=None, height=60, spacing=5)
-        row.add_widget(Label(text=username, size_hint_x=0.3))
+        card = LuxCard()
 
-        balance = self.data_handler.get_user_balance(username)
-        row.add_widget(Label(text=f"{balance} J", size_hint_x=0.2))
+        # ---- info row: name (left) + balance (right) ----
+        info = BoxLayout(
+            orientation='horizontal',
+            size_hint_y=None, height=dp(32),
+        )
+        info.add_widget(Label(
+            text=f'[b]{username}[/b]', markup=True,
+            color=TEXT, font_size=dp(15),
+            halign='left', valign='middle',
+            size_hint=(0.55, 1),
+            text_size=(None, None),
+        ))
+        balance = int(self.data_handler.get_user_balance(username))
+        info.add_widget(Label(
+            text=f'{balance:,} J',
+            color=GOLD, bold=True, font_size=dp(15),
+            halign='right', valign='middle',
+            size_hint=(0.45, 1),
+            text_size=(None, None),
+        ))
+        card.add_widget(info)
 
-        # Buttons
-        delete_btn = Button(text='Delete', size_hint_x=0.2)
-        delete_btn.bind(on_press=lambda x, u=username: self.delete_user(u))
-        adjust_btn = Button(text='Adjust', size_hint_x=0.2)
-        adjust_btn.bind(on_press=lambda x, u=username: self.show_adjust_popup(u))
-        edit_btn = Button(text='Edit', size_hint_x=0.2)
-        edit_btn.bind(on_press=lambda x, u=username: self.show_edit_popup(u))
+        # ---- action row: uniform, roomy buttons ----
+        actions = BoxLayout(
+            orientation='horizontal',
+            size_hint_y=None, height=dp(42), spacing=dp(6),
+        )
 
-        row.add_widget(delete_btn)
-        row.add_widget(adjust_btn)
-        row.add_widget(edit_btn)
-        return row
+        adjust_btn = RoundedButton(
+            text='Adjust', bg_color=SAPPHIRE,
+            size_hint=(1, 1),
+        )
+        adjust_btn.bind(
+            on_press=lambda x, u=username: self.show_adjust_popup(u))
 
+        edit_btn = RoundedButton(
+            text='Edit', bg_color=AMETHYST,
+            size_hint=(1, 1),
+        )
+        edit_btn.bind(
+            on_press=lambda x, u=username: self.show_edit_popup(u))
+
+        delete_btn = RoundedButton(
+            text='Delete', bg_color=ROSE,
+            size_hint=(1, 1),
+        )
+        delete_btn.bind(
+            on_press=lambda x, u=username: self.delete_user(u))
+
+        actions.add_widget(adjust_btn)
+        actions.add_widget(edit_btn)
+        actions.add_widget(delete_btn)
+        card.add_widget(actions)
+
+        return card
+
+    # ---------------------------------------------------------
+    # delete (restyled popup)
+    # ---------------------------------------------------------
     def delete_user(self, username):
-        # Confirmation popup
-        content = BoxLayout(orientation='vertical')
-        content.add_widget(Label(text=f"Are you sure you want to delete {username}?"))
-        btn_layout = BoxLayout(size_hint_y=0.3)
-        confirm_btn = Button(text='Yes')
-        cancel_btn = Button(text='No')
-        btn_layout.add_widget(confirm_btn)
-        btn_layout.add_widget(cancel_btn)
-        content.add_widget(btn_layout)
-        popup = Popup(title='Confirm Delete', content=content, size_hint=(0.8, 0.4))
-        confirm_btn.bind(on_press=lambda x: self._do_delete(username, popup))
+        content = BoxLayout(
+            orientation='vertical',
+            spacing=dp(10), padding=dp(12),
+        )
+        content.add_widget(Label(
+            text=f'Delete [b]{username}[/b]?', markup=True,
+            color=TEXT, font_size=dp(16),
+            size_hint_y=None, height=dp(30),
+        ))
+        content.add_widget(Label(
+            text='This cannot be undone.',
+            color=TEXT_DIM, font_size=dp(13),
+            size_hint_y=None, height=dp(24),
+        ))
+
+        btn_row = BoxLayout(
+            size_hint_y=None, height=dp(46), spacing=dp(8),
+        )
+        cancel_btn = RoundedButton(
+            text='Cancel', bg_color=SAPPHIRE, size_hint=(1, 1))
+        confirm_btn = RoundedButton(
+            text='Delete', bg_color=ROSE, size_hint=(1, 1))
+        btn_row.add_widget(cancel_btn)
+        btn_row.add_widget(confirm_btn)
+        content.add_widget(btn_row)
+
+        popup = Popup(
+            title='Confirm Delete', content=content,
+            size_hint=(0.8, 0.4), title_color=GOLD,
+        )
         cancel_btn.bind(on_press=popup.dismiss)
+        confirm_btn.bind(on_press=lambda x: self._do_delete(username, popup))
         popup.open()
 
     def _do_delete(self, username, popup):
@@ -604,24 +776,31 @@ class AdminScreen(Screen):
         popup.dismiss()
         self.refresh_users()
 
+    # ---------------------------------------------------------
+    # adjust (restyled popup, same logic)
+    # ---------------------------------------------------------
     def show_adjust_popup(self, username):
-        """Popup to add to, subtract from, or set a user's balance."""
+        content = BoxLayout(
+            orientation='vertical',
+            spacing=dp(8), padding=dp(12),
+        )
 
-        content = BoxLayout(orientation='vertical', spacing=8, padding=10)
-
-        # --- Header + live balance ---
         content.add_widget(Label(
-            text=f"[b]{username}[/b]", markup=True,
-            size_hint_y=None, height=25
+            text=f'[b]{username}[/b]', markup=True,
+            color=TEXT, font_size=dp(16),
+            size_hint_y=None, height=dp(26),
         ))
         balance_label = Label(
-            text=f"Balance: {self.data_handler.get_user_balance(username)} J",
-            size_hint_y=None, height=30
+            text=f'Balance: {self.data_handler.get_user_balance(username):,} J',
+            color=GOLD, font_size=dp(14),
+            size_hint_y=None, height=dp(26),
         )
         content.add_widget(balance_label)
 
-        # --- Mode selector ---
-        mode_row = BoxLayout(size_hint_y=None, height=40, spacing=5)
+        # mode toggles — keep plain ToggleButtons but size them consistently
+        mode_row = BoxLayout(
+            size_hint_y=None, height=dp(40), spacing=dp(6),
+        )
         add_tb = ToggleButton(text='Add', group='adjust_mode',
                               state='down', allow_no_selection=False)
         sub_tb = ToggleButton(text='Subtract', group='adjust_mode',
@@ -632,40 +811,52 @@ class AdminScreen(Screen):
             mode_row.add_widget(tb)
         content.add_widget(mode_row)
 
-        # --- Amount entry ---
-        amount_input = TextInput(
+        amount_input = RoundedTextInput(
             hint_text='Amount in J',
             input_filter='float',
             multiline=False,
-            size_hint_y=None, height=40
+            size_hint=(1, None), height=dp(46),
         )
         content.add_widget(amount_input)
 
-        # --- Quick amounts ---
-        quick_row = BoxLayout(size_hint_y=None, height=35, spacing=5)
+        quick_row = BoxLayout(
+            size_hint_y=None, height=dp(40), spacing=dp(6),
+        )
         for amt in (100, 1000, 10000, 100000):
-            qb = Button(text=f"{amt:,}")
-            qb.bind(on_press=lambda x, a=amt: setattr(amount_input, 'text', str(a)))
+            qb = RoundedButton(
+                text=f'{amt:,}', bg_color=AMETHYST,
+                size_hint=(1, 1),
+            )
+            qb.bind(on_press=lambda x, a=amt:
+                    setattr(amount_input, 'text', str(a)))
             quick_row.add_widget(qb)
         content.add_widget(quick_row)
 
-        status_label = Label(text='', size_hint_y=None, height=25)
+        status_label = Label(
+            text='', color=TEXT_DIM, font_size=dp(13),
+            size_hint_y=None, height=dp(26),
+        )
         content.add_widget(status_label)
 
-        # --- Actions ---
-        btn_layout = BoxLayout(size_hint_y=None, height=45, spacing=5)
-        apply_btn = Button(text='Apply')
-        close_btn = Button(text='Close')
+        btn_layout = BoxLayout(
+            size_hint_y=None, height=dp(46), spacing=dp(8),
+        )
+        apply_btn = RoundedButton(
+            text='Apply', bg_color=EMERALD, size_hint=(1, 1))
+        close_btn = RoundedButton(
+            text='Close', bg_color=ROSE, size_hint=(1, 1))
         btn_layout.add_widget(apply_btn)
         btn_layout.add_widget(close_btn)
         content.add_widget(btn_layout)
 
-        popup = Popup(title='Adjust Balance', content=content,
-                      size_hint=(0.85, 0.65))
+        popup = Popup(
+            title='Adjust Balance', content=content,
+            size_hint=(0.85, 0.7), title_color=GOLD,
+        )
 
         def set_status(msg, error=False):
             status_label.text = msg
-            status_label.color = (1, 0.3, 0.3, 1) if error else (0.4, 1, 0.4, 1)
+            status_label.color = (1, 0.3, 0.3, 1) if error else EMERALD
 
         def apply_adjustment(instance):
             raw = amount_input.text.strip()
@@ -698,10 +889,11 @@ class AdminScreen(Screen):
                 set_status('No change needed.')
                 return
 
-            # Same guard as DataHandler.add_to_balance, but checked up front
             if delta < 0 and current + delta < 0:
-                set_status(f"Insufficient balance: {username} has {current} J.",
-                           error=True)
+                set_status(
+                    f"Insufficient balance: {username} has {int(current)} J.",
+                    error=True,
+                )
                 return
 
             metadata = {'admin_action': mode, 'previous_balance': current}
@@ -710,101 +902,103 @@ class AdminScreen(Screen):
                 if delta > 0:
                     self.data_handler.update_balance_with_transaction(
                         None, username, delta,
-                        transaction_type='admin_adjust', metadata=metadata
+                        transaction_type='admin_adjust', metadata=metadata,
                     )
                 else:
                     self.data_handler.update_balance_with_transaction(
                         username, None, abs(delta),
-                        transaction_type='admin_adjust', metadata=metadata
+                        transaction_type='admin_adjust', metadata=metadata,
                     )
             except Exception as e:
                 set_status(f'Error: {e}', error=True)
                 return
 
             new_balance = self.data_handler.get_user_balance(username)
-            balance_label.text = f"Balance: {new_balance} J"
+            balance_label.text = f'Balance: {int(new_balance):,} J'
             amount_input.text = ''
-            set_status(f"Updated: {current} J -> {new_balance} J")
+            set_status(f'Updated: {int(current):,} J → {int(new_balance):,} J')
             self.refresh_users()
 
         apply_btn.bind(on_press=apply_adjustment)
         close_btn.bind(on_press=popup.dismiss)
         popup.open()
 
+    # ---------------------------------------------------------
+    # edit (tabbed popup — logic unchanged, chrome restyled)
+    # ---------------------------------------------------------
     def show_edit_popup(self, username):
-        """Tabbed editor for profile / services / tasks. Each save is hashed + logged."""
-        admin_id = self.current_username or "admin"
+        admin_id = self.current_username or 'admin'
 
         tabs = TabbedPanel(do_default_tab=False, size_hint=(1, 1))
-
-        status_label = Label(text='', size_hint_y=None, height=25)
-
-        def add_service(instance):
-            open_service_popup(
-                self, provider_id=username,
-                on_saved=lambda data: save_services(
-                    get_services() + [data], 'service_add', {'service': data}
-                ),
-            )
-
-        def edit_service(idx):
-            items = get_services()
-            if idx >= len(items):
-                return
-            original = items[idx]
-
-            def on_saved(data, i=idx):
-                current = get_services()
-                current[i] = data
-                save_services(current, 'service_edit',
-                              {'index': i, 'service': data})
-
-            open_service_popup(self, service_data=original, on_saved=on_saved)
+        status_label = Label(
+            text='', color=TEXT_DIM, font_size=dp(13),
+            size_hint_y=None, height=dp(24),
+        )
 
         # ---- helper: refresh a list grid in place ----
         def rebuild_grid(grid, items, on_edit, on_delete):
             grid.clear_widgets()
             for i, item in enumerate(items):
-                row = BoxLayout(size_hint_y=None, height=55, spacing=4)
+                row = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(4))
                 preview = json.dumps(item)
                 if len(preview) > 60:
-                    preview = preview[:57] + "..."
-                row.add_widget(Label(text=preview, size_hint_x=0.6, halign='left',
-                                     valign='middle', text_size=(None, None)))
-                edit_btn = Button(text='Edit', size_hint_x=0.2)
+                    preview = preview[:57] + '...'
+                row.add_widget(Label(
+                    text=preview,
+                    size_hint_x=0.55,
+                    halign='left', valign='middle',
+                    text_size=(None, None),
+                ))
+                edit_btn = RoundedButton(
+                    text='Edit', bg_color=AMETHYST,
+                    size_hint_x=0.225,
+                )
                 edit_btn.bind(on_press=lambda x, idx=i: on_edit(idx))
-                del_btn = Button(text='Del', size_hint_x=0.2)
+                del_btn = RoundedButton(
+                    text='Del', bg_color=ROSE,
+                    size_hint_x=0.225,
+                )
                 del_btn.bind(on_press=lambda x, idx=i: on_delete(idx))
                 row.add_widget(edit_btn)
                 row.add_widget(del_btn)
                 grid.add_widget(row)
 
-        # ==================== PROFILE TAB ====================
+        # ==================== PROFILE ====================
         profile = self.data_handler.load_user_profile(username)
 
         profile_tab = TabbedPanelItem(text='Profile')
-        profile_box = BoxLayout(orientation='vertical', spacing=6, padding=6)
+        profile_box = BoxLayout(
+            orientation='vertical', spacing=dp(8), padding=dp(8))
 
-        profile_box.add_widget(Label(text='Bio:', size_hint_y=None, height=20))
-        bio_input = TextInput(text=profile.get('bio', ''), multiline=True,
-                              size_hint_y=None, height=90)
+        profile_box.add_widget(Label(
+            text='Bio:', color=TEXT_DIM, size_hint_y=None, height=dp(20)))
+
+        bio_input = RoundedTextInput(
+            text=profile.get('bio', ''),
+            multiline=True,
+            size_hint=(1, None), height=dp(90),
+        )
         profile_box.add_widget(bio_input)
 
-        admin_row = BoxLayout(size_hint_y=None, height=30)
-        admin_row.add_widget(Label(text='Admin:'))
+        admin_row = BoxLayout(size_hint_y=None, height=dp(30))
+        admin_row.add_widget(Label(text='Admin:', color=TEXT))
         admin_cb = CheckBox(active=bool(profile.get('admin', False)))
         admin_row.add_widget(admin_cb)
         profile_box.add_widget(admin_row)
 
-        anon_row = BoxLayout(size_hint_y=None, height=30)
-        anon_row.add_widget(Label(text='Anonymize:'))
+        anon_row = BoxLayout(size_hint_y=None, height=dp(30))
+        anon_row.add_widget(Label(text='Anonymize:', color=TEXT))
         anon_cb = CheckBox(active=bool(profile.get('anonymize', False)))
         anon_row.add_widget(anon_cb)
         profile_box.add_widget(anon_row)
 
-        pic_row = BoxLayout(size_hint_y=None, height=30, spacing=4)
-        pic_row.add_widget(Label(text='Profile Pic:', size_hint_x=0.4))
-        pic_input = TextInput(text=profile.get('profile_pic', ''), multiline=False)
+        pic_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(6))
+        pic_row.add_widget(Label(
+            text='Profile Pic:', color=TEXT, size_hint_x=0.35))
+        pic_input = RoundedTextInput(
+            text=profile.get('profile_pic', ''),
+            multiline=False, size_hint=(0.65, 1),
+        )
         pic_row.add_widget(pic_input)
         profile_box.add_widget(pic_row)
 
@@ -818,22 +1012,26 @@ class AdminScreen(Screen):
             self.data_handler.update_user_profile(username, updates)
             entry = self.data_handler.log_admin_action(
                 admin_id, username, 'profile_edit',
-                {'updated_fields': list(updates.keys())}
+                {'updated_fields': list(updates.keys())},
             )
             status_label.text = f"Profile saved. Hash: {entry['hash'][:12]}..."
 
-        save_profile_btn = Button(text='Save Profile', size_hint_y=None, height=40)
+        save_profile_btn = RoundedButton(
+            text='Save Profile', bg_color=EMERALD,
+            size_hint=(1, None), height=dp(44),
+        )
         save_profile_btn.bind(on_press=save_profile)
         profile_box.add_widget(save_profile_btn)
         profile_tab.add_widget(profile_box)
         tabs.add_widget(profile_tab)
 
-        # ==================== SERVICES TAB ====================
+        # ==================== SERVICES ====================
         services_tab = TabbedPanelItem(text='Services')
-        services_box = BoxLayout(orientation='vertical', spacing=6, padding=6)
+        services_box = BoxLayout(
+            orientation='vertical', spacing=dp(8), padding=dp(8))
 
         services_scroll = ScrollView()
-        services_grid = GridLayout(cols=1, spacing=5, size_hint_y=None)
+        services_grid = GridLayout(cols=1, spacing=dp(6), size_hint_y=None)
         services_grid.bind(minimum_height=services_grid.setter('height'))
         services_scroll.add_widget(services_grid)
         services_box.add_widget(services_scroll)
@@ -848,6 +1046,27 @@ class AdminScreen(Screen):
             rebuild_grid(services_grid, get_services(),
                          edit_service, delete_service)
 
+        def add_service(instance):
+            open_service_popup(
+                self, provider_id=username,
+                on_saved=lambda data: save_services(
+                    get_services() + [data], 'service_add', {'service': data}
+                ),
+            )
+
+        def edit_service(idx):
+            items = get_services()
+            if idx >= len(items):
+                return
+
+            def on_saved(data, i=idx):
+                current = get_services()
+                current[i] = data
+                save_services(current, 'service_edit',
+                              {'index': i, 'service': data})
+
+            open_service_popup(self, service_data=items[idx], on_saved=on_saved)
+
         def delete_service(idx):
             items = get_services()
             if idx >= len(items):
@@ -855,18 +1074,22 @@ class AdminScreen(Screen):
             removed = items.pop(idx)
             save_services(items, 'service_delete', {'removed': removed})
 
-        add_service_btn = Button(text='+ Add Service', size_hint_y=None, height=40)
+        add_service_btn = RoundedButton(
+            text='+ Add Service', bg_color=AMETHYST,
+            size_hint=(1, None), height=dp(44),
+        )
         add_service_btn.bind(on_press=add_service)
         services_box.add_widget(add_service_btn)
         services_tab.add_widget(services_box)
         tabs.add_widget(services_tab)
 
-        # ==================== TASKS TAB ====================
+        # ==================== TASKS ====================
         tasks_tab = TabbedPanelItem(text='Tasks')
-        tasks_box = BoxLayout(orientation='vertical', spacing=6, padding=6)
+        tasks_box = BoxLayout(
+            orientation='vertical', spacing=dp(8), padding=dp(8))
 
         tasks_scroll = ScrollView()
-        tasks_grid = GridLayout(cols=1, spacing=5, size_hint_y=None)
+        tasks_grid = GridLayout(cols=1, spacing=dp(6), size_hint_y=None)
         tasks_grid.bind(minimum_height=tasks_grid.setter('height'))
         tasks_scroll.add_widget(tasks_grid)
         tasks_box.add_widget(tasks_scroll)
@@ -875,7 +1098,6 @@ class AdminScreen(Screen):
             return self.data_handler.load_user_profile(username).get('tasks', [])
 
         def save_tasks(new_list, action, details):
-            # Tasks have no dedicated overwrite helper, so save the whole profile.
             prof = self.data_handler.load_user_profile(username)
             prof['tasks'] = new_list
             self.data_handler.save_user_profile(username, prof)
@@ -914,23 +1136,34 @@ class AdminScreen(Screen):
             removed = items.pop(idx)
             save_tasks(items, 'task_delete', {'removed': removed})
 
-        add_task_btn = Button(text='+ Add Task', size_hint_y=None, height=40)
+        add_task_btn = RoundedButton(
+            text='+ Add Task', bg_color=AMETHYST,
+            size_hint=(1, None), height=dp(44),
+        )
         add_task_btn.bind(on_press=add_task)
         tasks_box.add_widget(add_task_btn)
         tasks_tab.add_widget(tasks_box)
         tabs.add_widget(tasks_tab)
 
-        # ==================== ROOT POPUP ====================
+        # ==================== ROOT ====================
         rebuild_grid(services_grid, get_services(), edit_service, delete_service)
         rebuild_grid(tasks_grid, get_tasks(), edit_task, delete_task)
 
-        close_btn = Button(text='Close', size_hint_y=None, height=40)
-        root = BoxLayout(orientation='vertical', spacing=6, padding=6)
+        close_btn = RoundedButton(
+            text='Close', bg_color=ROSE,
+            size_hint=(1, None), height=dp(44),
+        )
+
+        root = BoxLayout(
+            orientation='vertical', spacing=dp(8), padding=dp(8))
         root.add_widget(tabs)
         root.add_widget(status_label)
         root.add_widget(close_btn)
 
-        popup = Popup(title=f'Edit {username}', content=root, size_hint=(0.9, 0.9))
+        popup = Popup(
+            title=f'Edit {username}', content=root,
+            size_hint=(0.9, 0.9), title_color=GOLD,
+        )
         close_btn.bind(on_press=popup.dismiss)
         popup.open()
 

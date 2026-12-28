@@ -1,46 +1,57 @@
-# This is security.py
-
-import bcrypt
-import hashlib
-from cryptography.fernet import Fernet
+# utils/security.py
+import os, hashlib, logging
 from base64 import urlsafe_b64encode
-import os
+import bcrypt
+from cryptography.fernet import Fernet, InvalidToken
 
-APP_SECRET = os.environ.get("GODS_APP_SECRET", "my-ultimate-secret")  # stored in env
+_log = logging.getLogger("gods.security")
+
+_LEGACY_SECRET = "my-ultimate-secret"     # what old records were encrypted with
+_LEGACY_PEPPER = "default_pepper"
+
+_APP_SECRET = os.environ.get("GODS_APP_SECRET")
+if not _APP_SECRET:
+    _log.critical(
+        "GODS_APP_SECRET not set — falling back to public legacy default. "
+        "Set this before deployment: "
+        "python -c 'import secrets; print(secrets.token_urlsafe(48))'"
+    )
+    _APP_SECRET = _LEGACY_SECRET
 
 def hash_password(password: str) -> str:
-    """Return a bcrypt hash (salted)."""
-    salt = bcrypt.gensalt()
-    bcrypt_hash = bcrypt.hashpw(password.encode(), salt)
-    return bcrypt_hash.decode()
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
 
-def derive_key(username: str, pepper: str) -> bytes:
-    """
-    Derive a Fernet key from app secret + username + pepper.
-    """
-    key_material = f"{APP_SECRET}:{username}:{pepper}".encode()
-    sha = hashlib.sha256(key_material).digest()
-    return urlsafe_b64encode(sha[:32])  # Fernet expects 32-byte urlsafe base64
+def _derive_key(secret: str, username: str, pepper: str) -> bytes:
+    material = f"{secret}:{username}:{pepper}".encode()
+    return urlsafe_b64encode(hashlib.sha256(material).digest())
+
+def _decrypt_with(secret, pepper, encrypted_hash, username):
+    return Fernet(_derive_key(secret, username, pepper)).decrypt(
+        encrypted_hash.encode()
+    ).decode()
 
 def encrypt_hash(bcrypt_hash: str, username: str, pepper: str) -> str:
-    key = derive_key(username, pepper)
-    f = Fernet(key)
-    return f.encrypt(bcrypt_hash.encode()).decode()
+    return Fernet(_derive_key(_APP_SECRET, username, pepper)).encrypt(
+        bcrypt_hash.encode()
+    ).decode()
 
 def decrypt_hash(encrypted_hash: str, username: str, pepper: str) -> str:
-    key = derive_key(username, pepper)
-    f = Fernet(key)
-    return f.decrypt(encrypted_hash.encode()).decode()
-
-def verify_password(input_password: str, stored_encrypted_hash: str, username: str, pepper: str) -> bool:
-    """
-    stored_encrypted_hash: what you saved during signup (Fernet(bcrypt_hash)).
-    Steps:
-      1) decrypt → bcrypt hash
-      2) bcrypt.checkpw(input_password, decrypted_hash)
-    """
+    # Try current secret first
     try:
-        decrypted_bcrypt_hash = decrypt_hash(stored_encrypted_hash, username, pepper)
-        return bcrypt.checkpw(input_password.encode(), decrypted_bcrypt_hash.encode())
+        return _decrypt_with(_APP_SECRET, pepper, encrypted_hash, username)
+    except (InvalidToken, ValueError):
+        pass
+    # Fall back to legacy combo for pre-migration records
+    try:
+        return _decrypt_with(_LEGACY_SECRET, _LEGACY_PEPPER,
+                             encrypted_hash, username)
+    except (InvalidToken, ValueError):
+        raise
+
+def verify_password(input_password: str, stored_encrypted_hash: str,
+                    username: str, pepper: str) -> bool:
+    try:
+        bh = decrypt_hash(stored_encrypted_hash, username, pepper)
+        return bcrypt.checkpw(input_password.encode(), bh.encode())
     except Exception:
         return False
