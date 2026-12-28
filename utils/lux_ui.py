@@ -202,29 +202,35 @@ class LuxCard(BoxLayout):
 
 
 class LuxDropDown(DropDown):
-    """Dark rounded container that matches the lux theme."""
+    """Rounded dark dropdown container for RoundedSpinner."""
+
+    radius = ListProperty([dp(12)])
+    panel_color = ListProperty([0.10, 0.12, 0.18, 0.97])
+
     def __init__(self, **kwargs):
-        kwargs.setdefault('bar_width', dp(3))
-        kwargs.setdefault('bar_color', list(GOLD))
-        kwargs.setdefault('bar_inactive_color', list(FIELD_EDGE))
-        kwargs.setdefault('background_color', (0, 0, 0, 0))   # we draw our own
-        kwargs.setdefault('background_normal', '')
-        kwargs.setdefault('background_down', '')
+        # DropDown is a ScrollView — it has no background_* properties.
+        # Do NOT pass those through kwargs.
         super().__init__(**kwargs)
 
         with self.canvas.before:
-            Color(0.09, 0.08, 0.15, 1)
-            self._bg = RoundedRectangle(radius=[dp(12)] * 4)
-            self._bd_c = Color(*CARD_EDGE)
-            self._bd_l = Line(width=1.0)
+            self._bg_c = Color(*self.panel_color)
+            self._bg_r = RoundedRectangle(
+                pos=self.pos,
+                size=self.size,
+                radius=self.radius,
+            )
 
-        self.bind(pos=self._sync, size=self._sync)
+        self.bind(
+            pos=self._redraw,
+            size=self._redraw,
+            radius=self._redraw,
+        )
+        self._redraw()
 
-    def _sync(self, *args):
-        self._bg.pos = self.pos
-        self._bg.size = self.size
-        self._bd_l.rounded_rectangle = (self.x, self.y, self.width,
-                                        self.height, dp(12))
+    def _redraw(self, *args):
+        self._bg_r.pos = self.pos
+        self._bg_r.size = self.size
+        self._bg_r.radius = self.radius
 
 # ---------------------------------------------------------------------------
 #  ROUNDED SPINNER (+ matching dropdown rows)
@@ -250,6 +256,110 @@ class LuxSpinnerOption(SpinnerOption):
         self._r.pos = (self.x + dp(4), self.y + dp(1))
         self._r.size = (max(self.width - dp(8), 0), self.height - dp(2))
 
+# in utils/lux_ui.py — add near the top with the other imports:
+from kivy.uix.togglebutton import ToggleButton
+
+class RoundedToggleButton(ToggleButton):
+    """Same chrome as RoundedButton, but swaps colors on `state == 'down'`."""
+    bg_color          = ListProperty(list(FIELD))
+    bg_color_active   = ListProperty(list(GOLD))
+    text_color        = ListProperty(list(TEXT))
+    text_color_active = ListProperty([0.06, 0.05, 0.10, 1])
+    border_color      = ListProperty([1, 1, 1, 0.18])
+    radius            = ListProperty([dp(18)] * 4)
+    shadow_color      = ListProperty([0, 0, 0, 0.35])
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault('background_normal', '')
+        kwargs.setdefault('background_down', '')
+        kwargs.setdefault('background_color', (0, 0, 0, 0))
+        kwargs.setdefault('font_size', dp(15))
+        super().__init__(**kwargs)
+        self.bold = True
+
+        with self.canvas.before:
+            self._sh_c = Color(*self.shadow_color)
+            self._sh_r = RoundedRectangle(radius=self.radius)
+            self._bg_c = Color(*self.bg_color)
+            self._bg_r = RoundedRectangle(radius=self.radius)
+        with self.canvas.after:
+            self._bd_c = Color(*self.border_color)
+            self._bd_l = Line(width=1.1)
+
+        self.bind(pos=self._refresh, size=self._refresh, state=self._refresh,
+                  bg_color=self._refresh, bg_color_active=self._refresh,
+                  border_color=self._refresh, radius=self._refresh,
+                  shadow_color=self._refresh)
+        self._refresh()
+
+    def _refresh(self, *args):
+        r = self.radius
+        self._sh_c.rgba = self.shadow_color
+        self._sh_r.pos = (self.x + dp(1), self.y - dp(3))
+        self._sh_r.size = (max(self.width - dp(2), 0), self.height)
+        self._sh_r.radius = r
+
+        active = self.state == 'down'
+        self._bg_c.rgba = self.bg_color_active if active else self.bg_color
+        self._bg_r.pos = self.pos
+        self._bg_r.size = self.size
+        self._bg_r.radius = r
+
+        self._bd_c.rgba = self.border_color
+        self._bd_l.rounded_rectangle = (self.x, self.y, self.width,
+                                        self.height, r[0])
+        self.color = self.text_color_active if active else self.text_color
+
+from kivy.uix.spinner import Spinner, SpinnerOption
+from kivy.graphics import Color, RoundedRectangle
+from kivy.properties import ListProperty
+from kivy.metrics import dp
+
+
+class RoundedSpinnerOption(SpinnerOption):
+    """Rounded dropdown item used inside RoundedSpinner's popup."""
+
+    bg_color = ListProperty([0.18, 0.20, 0.28, 1])
+    bg_color_down = ListProperty([0.28, 0.32, 0.44, 1])
+    radius = ListProperty([dp(10)])
+    text_color = ListProperty([1, 1, 1, 1])
+
+    def __init__(self, **kwargs):
+        # Kill Kivy's default rectangular background
+        kwargs.setdefault('background_normal', '')
+        kwargs.setdefault('background_down', '')
+        kwargs.setdefault('background_color', (0, 0, 0, 0))
+        kwargs.setdefault('color', self.text_color)
+        kwargs.setdefault('halign', 'left')
+        kwargs.setdefault('valign', 'middle')
+
+        super().__init__(**kwargs)
+
+        # Rounded fill
+        with self.canvas.before:
+            self._bg_color_inst = Color(*self.bg_color)
+            self._bg_rect = RoundedRectangle(
+                pos=self.pos,
+                size=self.size,
+                radius=self.radius,
+            )
+
+        self.bind(
+            pos=self._update_bg,
+            size=self._update_bg,
+            radius=self._update_bg,
+            state=self._on_state,
+        )
+
+    def _update_bg(self, *args):
+        self._bg_rect.pos = self.pos
+        self._bg_rect.size = self.size
+        self._bg_rect.radius = self.radius
+
+    def _on_state(self, instance, value):
+        self._bg_color_inst.rgba = (
+            self.bg_color_down if value == 'down' else self.bg_color
+        )
 
 class RoundedSpinner(Spinner):
     bg_color     = ListProperty(list(FIELD))
@@ -257,7 +367,6 @@ class RoundedSpinner(Spinner):
     radius       = ListProperty([dp(14)] * 4)
 
     def __init__(self, **kwargs):
-        super().__init__(**kwargs)
         kwargs.setdefault('background_normal', '')
         kwargs.setdefault('background_down', '')
         kwargs.setdefault('background_disabled_normal', '')
@@ -266,6 +375,8 @@ class RoundedSpinner(Spinner):
         kwargs.setdefault('font_size', dp(15))
         kwargs.setdefault('dropdown_cls', LuxDropDown)
         kwargs.setdefault('option_cls', LuxSpinnerOption)
+        super().__init__(**kwargs)
+
 
         with self.canvas.before:
             self._bg_c = Color(*self.bg_color)

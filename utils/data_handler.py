@@ -295,8 +295,6 @@ PREDEFINED_TASKS = {
         {"name": "Replacing Thermostat", "joules": 1800, "description": "Disconnect old, wire and test new"},
         {"name": "Caulking Windows/Doors (per 10ft)", "joules": 1200, "description": "Apply sealant, smooth, dry"},
     ]
-
-
 }
 
 class AdapterFactory:
@@ -314,13 +312,67 @@ class AdapterFactory:
         else:
             raise ValueError(f"Unknown backend type: {backend_type}")
 
-
-
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, '..', 'data')
 PROFILES_DIR = os.path.join(DATA_DIR, 'profiles')
 ACCOUNTS_PATH = "accounts.json"
 LEDGER_PATH = os.path.join(DATA_DIR, "data_ledger.json")
+
+# ---------------------------------------------------------------------------
+#  CATEGORY_CONFIG — reward design.
+#
+#  Values encoded here:
+#    - Manual labour that is necessary and unpleasant (Sanitation,
+#      Construction) earns a premium per unit of effort.
+#    - Work that drives modernization (Mental & Artistic) earns a premium
+#      so the system does not discourage skilled cognitive contribution.
+#    - Agricultural, social, and fitness work are rewarded, but not
+#      elevated above either of the above.
+#    - Food Preparation is baseline (1.0) — it is universally necessary
+#      and pleasant enough that it does not need a premium.
+#
+#  The multiplier scales EVERY task in the category. To tune a single
+#  task, edit its `joules` directly. To tune a whole category, edit the
+#  multiplier here. Adjust with a sentence explaining why.
+# ---------------------------------------------------------------------------
+CATEGORY_CONFIG = {
+    "Food Preparation": {
+        "multiplier": 1.4,
+        "unit": "kg processed",
+        "slider_min": 0.5, "slider_max": 20.0, "step": 0.5,
+    },
+    "Sanitation": {
+        "multiplier": 1.8,
+        "unit": "minutes / kg of debris",
+        "slider_min": 1.0, "slider_max": 60.0, "step": 1.0,
+    },
+    "Agriculture": {
+        "multiplier": 1.8,
+        "unit": "kg / plants / fields",
+        "slider_min": 0.5, "slider_max": 50.0, "step": 0.5,
+    },
+    "Exercise": {
+        "multiplier": 1.2,
+        "unit": "sessions / hours",
+        "slider_min": 0.5, "slider_max": 20.0, "step": 0.5,
+    },
+    "Mental and Artistic Tasks": {
+        "multiplier": 1.3,
+        "unit": "hours",
+        "slider_min": 0.5, "slider_max": 8.0, "step": 0.5,
+    },
+    "Social Tasks": {
+        "multiplier": 1.3,
+        "unit": "hours / sessions",
+        "slider_min": 0.5, "slider_max": 10.0, "step": 0.5,
+    },
+    "Construction & Handyman Services": {
+        "multiplier": 1.9,
+        "unit": "sections / sq ft / hours",
+        "slider_min": 0.5, "slider_max": 20.0, "step": 0.5,
+    },
+}
+
 
 class DataHandler:
     def __init__(self, backend='json', **kwargs):
